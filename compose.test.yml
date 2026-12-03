@@ -1,0 +1,14 @@
+name: laravel-go-natsqueue-test
+
+services:
+  nats:
+    image: nats:2.15-alpine
+    command: [nats-server, -js, -sd, /data, -m, "8222"]
+    ports:
+      - 127.0.0.1:54222:4222
+    tmpfs:
+      - /data
+    healthcheck:
+      test: wget -qO- http://127.0.0.1:8222/healthz
+      interval: 1s
+      retries: 30
