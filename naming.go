@@ -12,8 +12,9 @@ import (
 
 const maxTokenLength = 120
 
-// encodeQueue 将任意 Laravel 队列名无碰撞编码为单个 NATS subject token。
-// 仅含字母、数字与 '-' 且不超过 64 字符的名称原样保留；其余名称使用无填充 Base32Hex 编码。
+// encodeQueue encodes a Laravel queue name into a single NATS subject token.
+// Plain names up to 64 ASCII letters, digits, or '-' stay verbatim;
+// other names use unpadded Base32Hex with a "q_" prefix and SHA-256 truncation beyond maxTokenLength.
 func encodeQueue(name string) string {
 	if len(name) > 0 && len(name) <= 64 && isPlainToken(name) {
 		return name
@@ -63,7 +64,7 @@ func consumerNextSubject(domain, stream, consumer string) string {
 	return fmt.Sprintf("$JS.API.CONSUMER.MSG.NEXT.%s.%s", stream, consumer)
 }
 
-// parseAckDelivered 从 JetStream $JS.ACK... 回复主题解析当前投递次数，解析失败时回退为 1。
+// parseAckDelivered extracts the 1-based delivery count from a JetStream $JS.ACK reply subject, defaulting to 1.
 func parseAckDelivered(reply string) int {
 	if !strings.HasPrefix(reply, "$JS.ACK.") {
 		return 1
@@ -111,7 +112,7 @@ func validStreamName(s string) bool {
 	return true
 }
 
-// scheduleAt 计算延迟任务的触发时间，并向上取整到整秒，确保不会在 delay 结束前触发。
+// scheduleAt returns now + delay rounded up to the next whole UTC second for JetStream message scheduling.
 func scheduleAt(now time.Time, delay time.Duration) time.Time {
 	target := now.UTC().Add(delay)
 	if target.Nanosecond() > 0 {

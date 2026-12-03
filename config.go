@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	// minNATSMajor 与 minNATSMinor 定义要求的最低 NATS Server 版本（2.15）。
+	// Minimum required NATS server version (2.15).
 	minNATSMajor = 2
 	minNATSMinor = 15
 
@@ -23,35 +23,35 @@ const (
 	pingTimeout  = 5 * time.Second
 )
 
-// Config 定义 NATS 队列驱动与 Laravel 扩展包的运行时配置。
+// Config defines runtime settings for the NATS queue driver and Laravel package.
 type Config struct {
-	// Connection 是注册到 Laravel 队列的 connection 名称，默认 "nats"。
+	// Connection is the Laravel queue connection name (default "nats").
 	Connection string
-	// Queue 是该连接使用的默认队列名称，默认 "default"。
+	// Queue is the default queue name for this connection (default "default").
 	Queue string
-	// URL 是 NATS 服务地址，多个集群节点以逗号分隔，默认 "nats://127.0.0.1:4222"。
+	// URL is the NATS server address; separate multiple servers with commas (default "nats://127.0.0.1:4222").
 	URL string
-	// Credentials 是 JWT 认证使用的 .creds 凭据文件路径。
+	// Credentials is the path to a NATS JWT .creds file.
 	Credentials string
-	// Name 是展示在 NATS 连接监控中的客户端名称。
+	// Name is the client name reported to NATS monitoring.
 	Name string
-	// Domain 是可选的 JetStream Domain 名称。
+	// Domain is an optional JetStream domain.
 	Domain string
-	// Stream 是存放任务消息的 JetStream WorkQueue Stream 名称，默认 "laravel_jobs"。
+	// Stream is the JetStream WorkQueue stream name (default "laravel_jobs").
 	Stream string
-	// Replicas 是 Stream 副本数（1~5），默认 1。
+	// Replicas is the JetStream stream replica count, from 1 to 5 (default 1).
 	Replicas int
-	// DuplicateWindow 是 JetStream 基于 Nats-Msg-Id 去重的时间窗口，默认 5m。
+	// DuplicateWindow is the JetStream Nats-Msg-Id deduplication window (default 5m).
 	DuplicateWindow time.Duration
-	// BlockFor 是 Reserve 空队列时阻塞等待唤醒的最大时长，0 表示立即返回，默认 5s。
+	// BlockFor is the maximum duration Reserve waits on empty queues; 0 returns immediately (default 5s).
 	BlockFor time.Duration
-	// AsyncAck 为 true 时 Delete 发送异步 +ACK 而非同步 DoubleAck，吞吐更高。
+	// AsyncAck configures Delete to send asynchronous +ACK when true; false waits for server acknowledgement.
 	AsyncAck bool
-	// Logger 是接收连接与队列日志的 slog.Logger，为 nil 时使用 slog.Default()。
+	// Logger receives connection and queue logs; defaults to slog.Default().
 	Logger *slog.Logger
 }
 
-// DefaultConfig 返回默认配置。
+// DefaultConfig returns a Config populated with default values.
 func DefaultConfig() Config {
 	return Config{
 		Connection:      "nats",
@@ -64,7 +64,7 @@ func DefaultConfig() Config {
 	}
 }
 
-// Validate 校验 Config 中全部字段的合法性。
+// Validate checks all Config fields and returns any validation errors.
 func (c Config) Validate() error {
 	var errs []error
 	if strings.TrimSpace(c.Connection) == "" {
@@ -94,33 +94,27 @@ func (c Config) Validate() error {
 
 func readConfig(env *config.Env, appName string) Config {
 	defaults := DefaultConfig()
+	parseDuration := func(raw string) (time.Duration, error) {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			return 0, errors.New("must be a non-negative duration")
+		}
+
+		return d, nil
+	}
 
 	return Config{
-		Connection:  env.String("NATS_QUEUE_CONNECTION", defaults.Connection),
-		Queue:       env.String("NATS_QUEUE", defaults.Queue),
-		URL:         env.String("NATS_URL", defaults.URL),
-		Credentials: env.String("NATS_CREDENTIALS", ""),
-		Name:        env.String("NATS_NAME", cmp.Or(appName, "laravel")),
-		Domain:      env.String("NATS_JETSTREAM_DOMAIN", ""),
-		Stream:      env.String("NATS_QUEUE_STREAM", defaults.Stream),
-		Replicas:    env.Int("NATS_QUEUE_REPLICAS", defaults.Replicas),
-		DuplicateWindow: env.Value("NATS_QUEUE_DUPLICATE_WINDOW", defaults.DuplicateWindow, func(raw string) (time.Duration, error) {
-			d, err := time.ParseDuration(raw)
-			if err != nil || d < 0 {
-				return 0, errors.New("isn't a non-negative duration")
-			}
-
-			return d, nil
-		}),
-		BlockFor: env.Value("NATS_QUEUE_BLOCK_FOR", defaults.BlockFor, func(raw string) (time.Duration, error) {
-			d, err := time.ParseDuration(raw)
-			if err != nil || d < 0 {
-				return 0, errors.New("isn't a non-negative duration")
-			}
-
-			return d, nil
-		}),
-		AsyncAck: env.Bool("NATS_QUEUE_ASYNC_ACK", false),
+		Connection:      env.String("NATS_QUEUE_CONNECTION", defaults.Connection),
+		Queue:           env.String("NATS_QUEUE", defaults.Queue),
+		URL:             env.String("NATS_URL", defaults.URL),
+		Credentials:     env.String("NATS_CREDENTIALS", ""),
+		Name:            env.String("NATS_NAME", cmp.Or(appName, "laravel")),
+		Domain:          env.String("NATS_JETSTREAM_DOMAIN", ""),
+		Stream:          env.String("NATS_QUEUE_STREAM", defaults.Stream),
+		Replicas:        env.Int("NATS_QUEUE_REPLICAS", defaults.Replicas),
+		DuplicateWindow: env.Value("NATS_QUEUE_DUPLICATE_WINDOW", defaults.DuplicateWindow, parseDuration),
+		BlockFor:        env.Value("NATS_QUEUE_BLOCK_FOR", defaults.BlockFor, parseDuration),
+		AsyncAck:        env.Bool("NATS_QUEUE_ASYNC_ACK", false),
 	}
 }
 
@@ -136,8 +130,7 @@ func (c Config) driverOptions() DriverOptions {
 	}
 }
 
-// Connect 按框架约定建立 NATS 连接并校验服务端版本达到 2.15 以上。
-// 连接配置无限重连与 10 秒心跳探测，断连、重连与异步错误均写入日志。
+// Connect opens a NATS connection with automatic reconnect and periodic pings, and verifies that the server runs NATS 2.15 or later.
 func Connect(cfg Config) (*nats.Conn, error) {
 	if strings.TrimSpace(cfg.URL) == "" {
 		return nil, errors.New("natsqueue: url is required")
@@ -181,7 +174,7 @@ func Connect(cfg Config) (*nats.Conn, error) {
 	return nc, nil
 }
 
-// Ping 执行一次 NATS 往返探测，连接未就绪或服务端不可达时返回错误。
+// Ping verifies that nc is connected and reachable with a server round-trip.
 func Ping(ctx context.Context, nc *nats.Conn) error {
 	if nc == nil {
 		return errors.New("natsqueue: nil nats connection")
@@ -189,12 +182,9 @@ func Ping(ctx context.Context, nc *nats.Conn) error {
 	if status := nc.Status(); status != nats.CONNECTED {
 		return fmt.Errorf("natsqueue: connection status is %s", status)
 	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, pingTimeout)
-		defer cancel()
-	}
-	if err := nc.FlushWithContext(ctx); err != nil {
+	pingCtx, cancel := withDefaultTimeout(ctx, pingTimeout)
+	defer cancel()
+	if err := nc.FlushWithContext(pingCtx); err != nil {
 		return fmt.Errorf("natsqueue: ping failed: %w", err)
 	}
 

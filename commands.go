@@ -13,7 +13,7 @@ import (
 	"go.laravel.com/console"
 )
 
-// StreamStatus 描述 NATS 队列所在 JetStream Stream 及各个队列的实时状态。
+// StreamStatus summarizes the JetStream stream and its per-queue states.
 type StreamStatus struct {
 	Stream   string
 	Exists   bool
@@ -24,7 +24,7 @@ type StreamStatus struct {
 	Queues   []QueueStatus
 }
 
-// QueueStatus 描述单个逻辑队列在 Stream 和 Consumer 侧的状态汇总。
+// QueueStatus summarizes pending, delayed, and consumer delivery state for a single queue.
 type QueueStatus struct {
 	Queue         string
 	HasConsumer   bool
@@ -36,7 +36,7 @@ type QueueStatus struct {
 	LastDelivered time.Time
 }
 
-// Check 校验 NATS 连接连通性、服务端版本（>= 2.15）、JetStream 启用状态及已存在 Stream 配置合法性。
+// Check verifies NATS connectivity, server version (>= 2.15), JetStream availability, and existing stream configuration.
 func (d *Driver) Check(ctx context.Context) error {
 	if err := Ping(ctx, d.nc); err != nil {
 		return err
@@ -63,7 +63,7 @@ func (d *Driver) Check(ctx context.Context) error {
 	return validateExistingStream(info.Config, d.desiredStreamConfig())
 }
 
-// Status 读取当前 Stream 与各队列的 Pending、Delayed、Reserved 等运行状态。
+// Status inspects the JetStream stream and its consumers to build a StreamStatus snapshot.
 func (d *Driver) Status(ctx context.Context) (StreamStatus, error) {
 	status := StreamStatus{Stream: d.opts.Stream}
 

@@ -2,6 +2,7 @@ package natsqueue
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,8 +12,7 @@ import (
 	"go.laravel.com/queue"
 )
 
-// Package 将 NATS 队列驱动作为标准 Laravel Go Package 安装到应用中。
-// 通过 Register 注册 QueueConnection、共享服务以及 nats:queue-check / nats:queue-status 命令。
+// Package installs the NATS queue driver, shared service, and console commands into a Laravel Go application.
 type Package struct {
 	configure []func(cfg *Config)
 
@@ -21,14 +21,13 @@ type Package struct {
 	lazy *lazyDriver
 }
 
-// New 返回一个 NATS 队列 Package。传入的 configure 函数按顺序在环境变量读取之后修改配置。
+// New creates a Package. Optional configure callbacks run in order after reading environment variables.
 func New(configure ...func(cfg *Config)) *Package {
 	return &Package{configure: configure}
 }
 
-// Register 将 NATS 队列连接、服务实例与诊断命令注册到 Laravel 应用。
-// Laravel 可能在同一 Package 值上多次调用 Register，因此每次调用都按同一配置重新装配，
-// 并延迟到首次使用队列或连接时再建立 NATS TCP 连接。
+// Register binds the NATS queue connection, package service, and console commands to app.
+// Each call rebuilds the configuration and creates a lazy driver that connects on first use.
 func (p *Package) Register(app *laravel.Registrar) error {
 	appName := ""
 	if appCfg := app.Config(); appCfg != nil {
@@ -65,12 +64,12 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	return nil
 }
 
-// From 从请求、任务或命令的 context 中返回已安装的 *Package 实例。
+// From retrieves the registered *Package from a request, job, or command context.
 func From(ctx context.Context) *Package {
 	return laravel.ServicesOf[*Package](ctx)
 }
 
-// Config 返回当前生效的配置副本。
+// Config returns a copy of the active package configuration.
 func (p *Package) Config() Config {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -78,7 +77,7 @@ func (p *Package) Config() Config {
 	return p.cfg
 }
 
-// Driver 返回底层 *Driver，首次调用时按配置建立 NATS 连接。
+// Driver returns the underlying *Driver, opening the NATS connection on first call.
 func (p *Package) Driver() (*Driver, error) {
 	p.mu.RLock()
 	lazy := p.lazy
@@ -90,7 +89,7 @@ func (p *Package) Driver() (*Driver, error) {
 	return lazy.get()
 }
 
-// Conn 返回包管理的共享 *nats.Conn，供应用其它组件复用，首次调用时建立连接。
+// Conn returns the shared *nats.Conn managed by the package, opening it on first call.
 func (p *Package) Conn() (*nats.Conn, error) {
 	d, err := p.Driver()
 	if err != nil {
@@ -100,13 +99,7 @@ func (p *Package) Conn() (*nats.Conn, error) {
 	return d.nc, nil
 }
 
-var errNotRegistered = &notRegisteredError{}
-
-type notRegisteredError struct{}
-
-func (*notRegisteredError) Error() string {
-	return "natsqueue: package has not been registered in a Laravel application"
-}
+var errNotRegistered = errors.New("natsqueue: package has not been registered in a Laravel application")
 
 type lazyDriver struct {
 	init        func() (*Driver, error)

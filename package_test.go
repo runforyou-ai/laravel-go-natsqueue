@@ -23,19 +23,12 @@ type recordedJob struct {
 type jobRecorder struct {
 	mu       sync.Mutex
 	messages []string
-	done     chan struct{}
 }
 
 func (r *jobRecorder) add(msg string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.messages = append(r.messages, msg)
-	if r.done != nil {
-		select {
-		case r.done <- struct{}{}:
-		default:
-		}
-	}
 }
 
 func (r *jobRecorder) list() []string {
@@ -103,7 +96,7 @@ func TestPackageRegistersConnectionAndSupportsRepeatedRegister(t *testing.T) {
 		cfg.Queue = "emails"
 	})
 
-	// 模拟框架在收集元数据与正式构建应用时在同一 Package 值上多次调用 Register。
+	// Simulate framework calling Register multiple times on the same Package value.
 	for range 2 {
 		app, err := laravel.New(laravel.Options{
 			Config:   laraveltest.Config(),
@@ -183,7 +176,7 @@ func TestLaravelEndToEndDelayedDispatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 未到期时不执行。
+	// Confirm the delayed job remains pending before its scheduled time.
 	client.Command("queue:work --stop-when-empty").AssertSuccessful()
 	if len(rec.list()) != 0 {
 		t.Fatalf("delayed job ran prematurely: %v", rec.list())

@@ -1,15 +1,11 @@
-// Package natsqueue 提供基于 NATS 2.15+ JetStream 的 Laravel Go 队列驱动与扩展包。
+// Package natsqueue implements a Laravel Go queue driver and package backed by NATS 2.15+ JetStream.
 //
-// 驱动以单一 WorkQueue Stream 承载所有动态队列，并使用 NATS 2.15+ 原生特性：
-//   - WorkQueuePolicy + FileStorage：每条任务确认后自动从 Stream 删除；
-//   - AllowMsgSchedules：使用服务端 Message Scheduling 实现延迟任务；
-//   - RePublish：将到达 .ready 主题的消息零载荷转发到 Core NATS .notify，实现无预拉取的即时阻塞唤醒；
-//   - AllowAtomicPublish：使用服务端原子批提交实现 BulkPusher；
-//   - AllowDirect：直接读取队头消息填充 Sizes.OldestPending。
-//
-// 协议边界：NATS JetStream 的 Ack/Nak/InProgress 仅按 Stream Sequence 索引，服务端不校验
-// Delivery Sequence。Reserved 句柄通过本地 settled 与 leaseDeadline 防止租约过期或结算后的
-// 重复操作；极端跨节点时钟漂移下的过期重投仍以服务端单次租约行为为准。
+// All queues share a single FileStorage WorkQueue stream configured with:
+//   - WorkQueuePolicy: messages are removed upon acknowledgement;
+//   - AllowMsgSchedules and AllowRollup: delayed jobs are scheduled natively on the server;
+//   - RePublish: arrivals on ready subjects emit header-only notifications for blocking workers;
+//   - AllowAtomicPublish: PushBulk commits batches atomically on the server;
+//   - AllowDirect: Sizes reads the oldest pending job directly.
 package natsqueue
 
 import (
@@ -32,14 +28,14 @@ import (
 )
 
 const (
-	// maxAtomicBatchSize 是 NATS 2.15 服务端默认单次原子批提交的消息上限。
+	// maxAtomicBatchSize is the server limit for a single JetStream atomic batch.
 	maxAtomicBatchSize = 1000
-	// delayedPollInterval 是阻塞等待时兜底检查延迟/重投任务的时间间隔。
+	// delayedPollInterval is the fallback polling interval during a blocked Reserve.
 	delayedPollInterval = 250 * time.Millisecond
-	// defaultOpTimeout 是调用方未设置 context 截止时间时的默认网络超时。
+	// defaultOpTimeout is the network timeout applied to contexts that carry an open deadline.
 	defaultOpTimeout = 5 * time.Second
 
-	// Atomic Batch Publish 协议头（nats-server v2.12+）。
+	// JetStream Atomic Batch Publish header names.
 	batchIDHeader       = "Nats-Batch-Id"
 	batchSequenceHeader = "Nats-Batch-Sequence"
 	batchCommitHeader   = "Nats-Batch-Commit"
@@ -52,21 +48,21 @@ var (
 	ackProgress       = []byte("+WPI")
 )
 
-// DriverOptions 配置独立的 NATS 队列驱动。
+// DriverOptions configures a standalone NATS queue driver.
 type DriverOptions struct {
-	// Stream 是 JetStream WorkQueue Stream 名称，默认 "laravel_jobs"。
+	// Stream is the JetStream WorkQueue stream name (default "laravel_jobs").
 	Stream string
-	// Domain 是可选的 JetStream Domain。
+	// Domain is an optional JetStream domain.
 	Domain string
-	// Replicas 是 Stream 副本数（1~5），默认 1。
+	// Replicas is the JetStream stream replica count, from 1 to 5 (default 1).
 	Replicas int
-	// DuplicateWindow 是基于 Nats-Msg-Id 去重的时间窗口，默认 5m。
+	// DuplicateWindow is the JetStream Nats-Msg-Id deduplication window (default 5m).
 	DuplicateWindow time.Duration
-	// BlockFor 是 Reserve 空队列时阻塞等待新任务的最大时长，0 表示不阻塞，默认 5s。
+	// BlockFor is the maximum duration Reserve waits on empty queues; 0 returns immediately (default 0).
 	BlockFor time.Duration
-	// AsyncAck 为 true 时 Delete 发送异步 +ACK 而非同步 DoubleAck，吞吐更高。
+	// AsyncAck configures Delete to send asynchronous +ACK when true; false waits for server acknowledgement.
 	AsyncAck bool
-	// Logger 是日志输出器，为 nil 时使用 slog.Default()。
+	// Logger receives queue logs; defaults to slog.Default().
 	Logger *slog.Logger
 }
 
@@ -103,7 +99,7 @@ func (o DriverOptions) validate() error {
 	return errors.Join(errs...)
 }
 
-// Driver 实现 queue.Driver、queue.BulkPusher、queue.Sizer 与 io.Closer。
+// Driver implements queue.Driver, queue.BulkPusher, queue.Sizer, and io.Closer.
 type Driver struct {
 	nc       *nats.Conn
 	js       jetstream.JetStream
@@ -133,7 +129,8 @@ type pullSlot struct {
 	ch    chan *nats.Msg
 }
 
-// NewDriver 基于已有的 *nats.Conn 构建队列驱动，调用 Close 不会关闭外部传入的 nc。
+// NewDriver creates a Driver backed by a caller-managed *nats.Conn.
+// Close unsubscribes internal subscriptions and flushes buffered messages while leaving connection lifecycle to the caller.
 func NewDriver(nc *nats.Conn, opts DriverOptions) (*Driver, error) {
 	return newDriver(nc, opts, false)
 }
@@ -174,7 +171,7 @@ func newDriver(nc *nats.Conn, opts DriverOptions, ownsConn bool) (*Driver, error
 	}, nil
 }
 
-// Close 退订内部拉取与通知订阅、刷新缓冲消息并在驱动持有连接时关闭连接。
+// Close unsubscribes internal pull and notify subscriptions, flushes buffered messages, and closes the connection when owned by Driver.
 func (d *Driver) Close() error {
 	d.notifyMu.Lock()
 	for token, sub := range d.notifySubs {
@@ -199,7 +196,7 @@ func (d *Driver) Close() error {
 	return flushErr
 }
 
-// Push 将任务载荷写入指定队列，delay 大于 0 时使用 NATS 原生 Message Scheduling 延迟投递。
+// Push enqueues payload onto queueName. Positive delays use JetStream native message scheduling.
 func (d *Driver) Push(ctx context.Context, queueName string, payload []byte, delay time.Duration) error {
 	if err := d.ensureStream(ctx); err != nil {
 		return err
@@ -230,7 +227,7 @@ func (d *Driver) Push(ctx context.Context, queueName string, payload []byte, del
 	return nil
 }
 
-// PushBulk 使用 NATS 2.15 原生 Atomic Batch Publish 按每批最多 1000 条原子入队。
+// PushBulk enqueues payloads atomically in chunks of up to 1000 messages using JetStream atomic batch publish.
 func (d *Driver) PushBulk(ctx context.Context, queueName string, payloads [][]byte) error {
 	if len(payloads) == 0 {
 		return nil
@@ -306,8 +303,8 @@ func (d *Driver) pushAtomicBatch(ctx context.Context, subject, queueToken string
 	return nil
 }
 
-// Reserve 按 queues 顺序从第一个非空队列领取一条任务。
-// BlockFor 大于 0 且队列暂时为空时，订阅 .notify 信号等待新任务或延迟到期，直到超时或 ctx 取消。
+// Reserve claims one job from the first non-empty queue in queues.
+// When BlockFor is positive and all queues are empty, Reserve waits for notify signals or periodic polls until a job arrives, BlockFor elapses, or ctx is canceled.
 func (d *Driver) Reserve(ctx context.Context, queues []string) (queue.Reserved, error) {
 	if len(queues) == 0 {
 		return nil, nil
@@ -328,7 +325,7 @@ func (d *Driver) Reserve(ctx context.Context, queues []string) (queue.Reserved, 
 	}
 	defer cleanup()
 
-	// 订阅生效后立刻再查一次，消除首次订阅建立窗口内入队导致的漏唤醒。
+	// Re-check immediately after registering subscriptions to capture jobs enqueued concurrently.
 	if job, err := d.tryReserve(ctx, queues); job != nil || err != nil {
 		return job, err
 	}
@@ -453,6 +450,7 @@ func (d *Driver) fetchOne(ctx context.Context, queueName string) (*nats.Msg, err
 		msg, err := d.requestNext(ctx, nextSubj)
 		if err != nil {
 			if attempt == 0 && errors.Is(err, nats.ErrNoResponders) {
+				d.logger.WarnContext(ctx, "queue consumer unavailable, recreating", "queue", queueName)
 				d.dropConsumer(queueName)
 				continue
 			}
@@ -462,18 +460,15 @@ func (d *Driver) fetchOne(ctx context.Context, queueName string) (*nats.Msg, err
 		if len(msg.Data) == 0 && len(msg.Header) > 0 {
 			if status := msg.Header.Get("Status"); status != "" {
 				descr := msg.Header.Get("Description")
-				switch {
-				case status == "404" || status == "408":
+				if status == "404" || status == "408" {
 					return nil, nil
-				case status == "503" || (status == "409" && strings.Contains(strings.ToLower(descr), "consumer deleted")):
-					if attempt == 0 {
-						d.dropConsumer(queueName)
-						continue
-					}
-					return nil, fmt.Errorf("natsqueue: pull status %s from %q: %s", status, queueName, descr)
-				default:
-					return nil, fmt.Errorf("natsqueue: pull status %s from %q: %s", status, queueName, descr)
 				}
+				if attempt == 0 && (status == "503" || (status == "409" && strings.Contains(strings.ToLower(descr), "consumer deleted"))) {
+					d.logger.WarnContext(ctx, "queue consumer missing, recreating", "queue", queueName, "status", status)
+					d.dropConsumer(queueName)
+					continue
+				}
+				return nil, fmt.Errorf("natsqueue: pull status %s from %q: %s", status, queueName, descr)
 			}
 		}
 
@@ -483,7 +478,7 @@ func (d *Driver) fetchOne(ctx context.Context, queueName string) (*nats.Msg, err
 	return nil, nil
 }
 
-// requestNext 从连接池复用持久 inbox 订阅向 JetStream Consumer 拉取单条消息，避免每次拉取产生 SUB/UNSUB。
+// requestNext pulls one message from nextSubj using a pooled persistent inbox subscription.
 func (d *Driver) requestNext(ctx context.Context, nextSubj string) (*nats.Msg, error) {
 	slot, err := d.acquirePullSlot()
 	if err != nil {
@@ -499,18 +494,14 @@ func (d *Driver) requestNext(ctx context.Context, nextSubj string) (*nats.Msg, e
 	defer cancel()
 
 	select {
-	case msg, ok := <-slot.ch:
-		if !ok {
-			d.discardPullSlot(slot)
-			return nil, nats.ErrConnectionClosed
-		}
+	case msg := <-slot.ch:
 		d.pullPool.Put(slot)
 		if len(msg.Data) == 0 && msg.Header.Get("Status") == "503" {
 			return nil, nats.ErrNoResponders
 		}
 		return msg, nil
 	case <-reqCtx.Done():
-		// 超时或取消时废弃该槽位订阅，避免延迟到达的回包串入后续请求。
+		// Unsubscribe timed-out slots so each pooled slot holds a clean inbox.
 		d.discardPullSlot(slot)
 		return nil, reqCtx.Err()
 	}
@@ -518,12 +509,7 @@ func (d *Driver) requestNext(ctx context.Context, nextSubj string) (*nats.Msg, e
 
 func (d *Driver) acquirePullSlot() (*pullSlot, error) {
 	if v := d.pullPool.Get(); v != nil {
-		slot := v.(*pullSlot)
-		// 清空任何意外残留，确保槽位干净。
-		for len(slot.ch) > 0 {
-			<-slot.ch
-		}
-		return slot, nil
+		return v.(*pullSlot), nil
 	}
 
 	inbox := d.nc.NewInbox()
@@ -557,7 +543,7 @@ func (d *Driver) discardPullSlot(slot *pullSlot) {
 	d.pullMu.Unlock()
 }
 
-// Clear 删除指定队列下的全部待执行、延迟中和已租约消息，并返回精确删除数量。
+// Clear purges all pending, delayed, and reserved messages for queueName and returns the purged count.
 func (d *Driver) Clear(ctx context.Context, queueName string) (int64, error) {
 	if err := d.ensureStream(ctx); err != nil {
 		return 0, err
@@ -609,7 +595,7 @@ func (d *Driver) purgeSubject(ctx context.Context, filter string) (uint64, error
 	return out.Purged, nil
 }
 
-// Sizes 返回队列当前 Pending、Delayed、Reserved 数量以及最老待执行任务的派发时间。
+// Sizes reports the pending, delayed, and reserved counts plus the oldest pending dispatch time for queueName.
 func (d *Driver) Sizes(ctx context.Context, queueName string) (queue.Sizes, error) {
 	if err := d.ensureStream(ctx); err != nil {
 		return queue.Sizes{}, err
@@ -758,7 +744,7 @@ func validateExistingStream(have, want jetstream.StreamConfig) error {
 	case !slices.Equal(have.Subjects, want.Subjects):
 		return fmt.Errorf("natsqueue: stream %s has subjects %v, want %v", want.Name, have.Subjects, want.Subjects)
 	case !have.AllowRollup || !have.AllowDirect || !have.AllowMsgSchedules || !have.AllowAtomicPublish:
-		return fmt.Errorf("natsqueue: stream %s is missing required NATS 2.15+ capabilities (AllowRollup, AllowDirect, AllowMsgSchedules, AllowAtomicPublish)", want.Name)
+		return fmt.Errorf("natsqueue: stream %s is missing required capabilities (AllowRollup, AllowDirect, AllowMsgSchedules, AllowAtomicPublish)", want.Name)
 	case have.RePublish == nil || have.RePublish.Source != want.RePublish.Source || have.RePublish.Destination != want.RePublish.Destination || !have.RePublish.HeadersOnly:
 		return fmt.Errorf("natsqueue: stream %s has incompatible RePublish configuration", want.Name)
 	case have.MaxAge > 0 || have.MaxMsgs > 0 || have.MaxBytes > 0 || have.MaxMsgsPerSubject > 0:
@@ -808,6 +794,8 @@ func (d *Driver) dropConsumer(queueName string) {
 	d.consumerMu.Unlock()
 }
 
+// reservedJob represents a single leased JetStream message; Renew, Delete, and Release
+// operate while the job is unsettled and within its local lease deadline.
 type reservedJob struct {
 	driver   *Driver
 	queue    string

@@ -1,29 +1,31 @@
 # laravel-go-natsqueue
 
-基于 **NATS 2.15+ JetStream** 的 [Laravel Go](https://laravel.com/go) 队列驱动与扩展包。不依赖任何数据库表或外部缓存存储，直接使用 NATS 高版本原生能力实现工作队列、延迟任务、原子批提交与实时阻塞唤醒。
+English | [简体中文](README.zh-CN.md)
 
-## 前置要求
+A [Laravel Go](https://laravel.com/go) queue driver and package backed by **NATS 2.15+ JetStream**. Job storage, delayed scheduling, atomic batch publishing, deduplication, and worker wakeup run natively on a single JetStream WorkQueue stream.
 
-- **Go**：1.27+
-- **NATS Server**：**2.15 或更高版本**，启动时必须开启 JetStream（`nats-server -js`）
-- **Laravel Go**：`go.laravel.com`
+## Requirements
 
-## 安装
+- **Go**: 1.27+
+- **NATS Server**: 2.15 or later with JetStream enabled (`nats-server -js`)
+- **Laravel Go**: `go.laravel.com`
+
+## Installation
 
 ```shell
 go get github.com/runforyou-ai/laravel-go-natsqueue
 ```
 
-## 快速接入（Laravel Package 模式）
+## Quick Start (Laravel Package)
 
-在 `bootstrap/app.go` 中将 `natsqueue.New()` 加入 `Options.Packages`：
+Register `natsqueue.New()` in `bootstrap/app.go`:
 
 ```go
 package bootstrap
 
 import (
-	laravel "go.laravel.com"
 	"github.com/runforyou-ai/laravel-go-natsqueue"
+	laravel "go.laravel.com"
 )
 
 func Options() laravel.Options {
@@ -36,7 +38,7 @@ func Options() laravel.Options {
 }
 ```
 
-在 `.env` 中配置连接与队列驱动：
+Configure the queue connection in `.env`:
 
 ```dotenv
 QUEUE_CONNECTION=nats
@@ -45,7 +47,7 @@ NATS_QUEUE_STREAM=laravel_jobs
 NATS_QUEUE=default
 ```
 
-如需在代码中覆盖部分参数：
+Override configuration fields in code when creating the package:
 
 ```go
 natsqueue.New(func(cfg *natsqueue.Config) {
@@ -54,17 +56,17 @@ natsqueue.New(func(cfg *natsqueue.Config) {
 })
 ```
 
-### 复用共享 NATS 连接
+### Shared NATS Connection
 
-扩展包会将自身注册为 Laravel 服务，业务代码或其它组件可通过 `natsqueue.From(ctx).Conn()` 获取并复用同一条 `*nats.Conn`（连接在首次使用时惰性建立，由 `App.Close()` 统一刷新并关闭）：
+`Package` registers itself as a Laravel service so application components can reuse the same `*nats.Conn`. The connection opens lazily on first use and is flushed and closed by `App.Close()`:
 
 ```go
 nc, err := natsqueue.From(ctx).Conn()
 ```
 
-## 独立驱动模式（`NewDriver`）
+## Standalone Driver (`NewDriver`)
 
-如果不使用 `laravel.Package` 自动装配，也可以基于已有 `*nats.Conn` 直接构造 `queue.Driver`：
+Construct a `queue.Driver` directly from an existing `*nats.Conn`:
 
 ```go
 nc, err := natsqueue.Connect(natsqueue.DefaultConfig())
@@ -78,55 +80,64 @@ driver, err := natsqueue.NewDriver(nc, natsqueue.DriverOptions{
 	Replicas: 1,
 	BlockFor: 5 * time.Second,
 })
+if err != nil {
+	return err
+}
+defer driver.Close()
 ```
 
-传入外部 `*nats.Conn` 时，调用 `driver.Close()` 仅刷新缓冲区，不会关闭外部传入的 `nc`。
+When using a caller-managed `*nats.Conn`, `driver.Close()` unsubscribes internal subscriptions and flushes buffered messages, leaving connection closing to the caller. In `DriverOptions`, `BlockFor` defaults to `0` (immediate return), while `DefaultConfig().BlockFor` (used by `Package`) defaults to `5s`.
 
-## 配置与环境变量
+## Configuration & Environment Variables
 
-| 环境变量 | `Config` 字段 | 默认值 | 说明 |
+| Environment Variable | `Config` Field | Default | Description |
 | --- | --- | --- | --- |
-| `NATS_QUEUE_CONNECTION` | `Connection` | `nats` | 注册到 Laravel 的队列连接名 |
-| `NATS_QUEUE` | `Queue` | `default` | 未显式指定队列名时使用的默认队列 |
-| `NATS_URL` | `URL` | `nats://127.0.0.1:4222` | NATS 地址，集群多节点以逗号分隔 |
-| `NATS_CREDENTIALS` | `Credentials` | `""` | JWT 认证 `.creds` 文件路径 |
-| `NATS_NAME` | `Name` | `APP_NAME` 或 `laravel` | 展示在 NATS 连接监控中的客户端名称 |
-| `NATS_JETSTREAM_DOMAIN` | `Domain` | `""` | 可选 JetStream Domain |
-| `NATS_QUEUE_STREAM` | `Stream` | `laravel_jobs` | 承载任务的 WorkQueue Stream 名称 |
-| `NATS_QUEUE_REPLICAS` | `Replicas` | `1` | Stream 副本数（1~5，集群生产建议 3） |
-| `NATS_QUEUE_DUPLICATE_WINDOW` | `DuplicateWindow` | `5m` | `Nats-Msg-Id` 去重时间窗口 |
-| `NATS_QUEUE_BLOCK_FOR` | `BlockFor` | `5s` | `Reserve` 空队列时阻塞等待的最大时长，`0` 为立即返回 |
-| `NATS_QUEUE_ASYNC_ACK` | `AsyncAck` | `false` | 为 `true` 时 `Delete` 发送异步 `+ACK` 而非同步 `DoubleAck`，吞吐更高 |
+| `NATS_QUEUE_CONNECTION` | `Connection` | `nats` | Laravel queue connection name |
+| `NATS_QUEUE` | `Queue` | `default` | Default queue name |
+| `NATS_URL` | `URL` | `nats://127.0.0.1:4222` | NATS server URL; separate cluster nodes with commas |
+| `NATS_CREDENTIALS` | `Credentials` | `""` | Path to a NATS JWT `.creds` file |
+| `NATS_NAME` | `Name` | `APP_NAME` or `laravel` | Client name reported to NATS monitoring |
+| `NATS_JETSTREAM_DOMAIN` | `Domain` | `""` | Optional JetStream domain |
+| `NATS_QUEUE_STREAM` | `Stream` | `laravel_jobs` | JetStream WorkQueue stream name |
+| `NATS_QUEUE_REPLICAS` | `Replicas` | `1` | Stream replica count (`1` to `5`; `3` for clustered setups) |
+| `NATS_QUEUE_DUPLICATE_WINDOW` | `DuplicateWindow` | `5m` | `Nats-Msg-Id` deduplication window |
+| `NATS_QUEUE_BLOCK_FOR` | `BlockFor` | `5s` | Maximum wait duration for `Reserve` on empty queues (`0` returns immediately) |
+| `NATS_QUEUE_ASYNC_ACK` | `AsyncAck` | `false` | `true` sends asynchronous `+ACK` in `Delete`; `false` waits for server confirmation |
 
-## 使用的 NATS 2.15+ 原生特性
+## JetStream Architecture
 
-驱动按单一 `WorkQueuePolicy` + `FileStorage` Stream 承载全部动态队列：
+All dynamic queues share one `WorkQueuePolicy` + `FileStorage` stream:
 
-1. **WorkQueue Retention**：任务被确认（默认同步 `DoubleAck`，开启 `AsyncAck` 时为异步 `+ACK`）后即刻从 Stream 删除，多 Worker 共享同一持久拉取消费者，每条任务只投递给一个 Worker。
-2. **连接级 Mux Pull 与持久通知复用**：`Reserve` 直接通过连接级复用 Inbox 向 `$JS.API.CONSUMER.MSG.NEXT` 发起非阻塞单条拉取，消除每次拉取的临时 `SUB`/`UNSUB` 集群路由开销；空队列阻塞等待时按队列复用一条持久 `.notify` 订阅，只在首次订阅时刷新一次网络缓冲区。
-3. **原生延迟调度（`AllowMsgSchedules` + `AllowRollup`）**：`Push(delay > 0)` 发送至 `<stream>.delayed.<token>.<id>`，通过 `Nats-Schedule: @at <RFC3339>` 与 `Nats-Schedule-Target` 由服务端到期自动投递到 `<stream>.ready.<token>` 并清理调度记录。创建或检视 Stream 时自动校准客户端与 NATS 服务端时钟偏移。
-4. **零载荷即时唤醒（`RePublish`）**：Stream 配置 `RePublish` 将进入 `.ready.*` 的消息仅转发消息头到 Core NATS `.notify.<token>`，使 `Reserve` 兼顾多队列优先级、`--stop-when-empty` 与即时唤醒。
-5. **原生原子批提交（`AllowAtomicPublish`）**：实现 `queue.BulkPusher`，按每批最多 1000 条使用 `Nats-Batch-Id` / `Nats-Batch-Sequence` / `Nats-Batch-Commit` 原子入队。
-6. **Direct Get（`AllowDirect`）**：实现 `queue.Sizer` 时直接读取队头消息填充 `Sizes.OldestPending`。
-7. **原生去重（`Nats-Msg-Id`）**：自动读取 Laravel payload 中的 `deduplication_id`，配合 `DuplicateWindow` 在窗口内去重。
-8. **无碰撞队列名编码**：纯 `[a-zA-Z0-9-]`（≤ 64 字符）直接作为 subject token 保持可读，其余名称使用无填充 Base32Hex 编码，避免 `a.b` 与 `a_b` 冲突，原始队列名保存在 Consumer `Metadata` 中。
+1. **WorkQueue Retention**: Jobs leave the stream immediately upon acknowledgement (`DoubleAck` by default, or `+ACK` when `AsyncAck` is `true`). All workers for a queue share one durable pull consumer (`q_<token>`).
+2. **Pooled Pull & Shared Notify Subscriptions**: `Reserve` performs single-message `no_wait` pulls over pooled persistent inbox subscriptions (`sync.Pool`), and shares one persistent `.notify.<token>` subscription per active queue for blocking waits.
+3. **Server-Side Delayed Scheduling (`AllowMsgSchedules` + `AllowRollup`)**: `Push` with positive delay publishes to `<stream>.delayed.<token>.<id>` with `Nats-Schedule: @at <RFC3339>` and `Nats-Schedule-Target: <stream>.ready.<token>`. Client/server clock skew is calibrated from `StreamInfo.TimeStamp` when opening the stream.
+4. **Header-Only Wakeup (`RePublish`)**: Arrivals on `<stream>.ready.*` emit header-only notifications on `<stream>.notify.{{wildcard(1)}}`, waking blocked workers with multi-queue priority order and `--stop-when-empty` intact.
+5. **Atomic Batch Publishing (`AllowAtomicPublish`)**: Implements `queue.BulkPusher`, committing chunks of up to 1,000 jobs atomically via `Nats-Batch-Id`, `Nats-Batch-Sequence`, and `Nats-Batch-Commit`.
+6. **Direct Inspection (`AllowDirect`)**: Implements `queue.Sizer`, reading the oldest pending message directly to populate `Sizes.OldestPending`.
+7. **Native Deduplication (`Nats-Msg-Id`)**: Reads `deduplication_id` from Laravel job payloads and sets `Nats-Msg-Id` (`dedup:<token>:<id>`) within `DuplicateWindow`.
+8. **Collision-Free Queue Naming**: ASCII `[a-zA-Z0-9-]` queue names up to 64 characters map directly as subject tokens; all other queue names use Base32Hex encoding with a `q_` prefix (truncated with a SHA-256 suffix past 120 characters). Original queue names are stored in consumer `Metadata["laravel_queue"]`.
 
-## CLI 运维命令
+## Server Deployment & Persistence
 
-安装扩展包后，应用自动获得以下两个命令：
+- **Single Node**: Configure NATS JetStream with `sync_interval: 1s` for high throughput, or `sync_interval: always` when every message write requires per-write `fsync`.
+- **Cluster**: Run a 3-node JetStream cluster with `NATS_QUEUE_REPLICAS=3`.
 
-- `nats:queue-check`：检查 NATS 连通性、服务端版本（≥ 2.15）、JetStream 可用性以及已存在 Stream 的配置兼容性。
-- `nats:queue-status`：输出当前 Stream 总消息数、字节数、副本数与各个队列的 `Pending`、`Delayed`、`Reserved`、`Redelivered`、`Waiting` 及最后投递时间。
+## CLI Commands
 
-## 协议与语义边界
+Installing `Package` registers two Laravel console commands:
 
-- **Stale Reservation（陈旧租约）**：NATS JetStream 服务端处理 `Ack`/`Nak`/`InProgress` 时仅按 Stream Sequence 查找待确认记录，不校验 Delivery Sequence。驱动在 `queue.Reserved` 句柄内部维护 `settled` 与本地 `leaseDeadline` 保护，租约到期或已结算后直接返回 `(false, nil)`，避免本地卡顿恢复后误操作已转交他人的任务。
-- **Release 延迟计数**：执行 `job.Release(ctx, delay)` 时通过 JetStream 原生 `NakWithDelay` 延迟重投；在该延迟窗口期间，NATS 服务端将该消息计入 Consumer 的 `NumAckPending`（即 `Sizes.Reserved`）而非 `Sizes.Delayed`。
-- **Stream 容量限制**：因 JetStream 不允许在启用 `AllowMsgSchedules` 的 Stream 上设置 `DiscardNew`，驱动会拒绝已配置 `MaxAge`、`MaxMsgs`、`MaxBytes` 或 `MaxMsgsPerSubject` 的 Stream，防止未执行任务在静默淘汰中丢失。
+- `nats:queue-check`: Verifies NATS connectivity, server version (`>= 2.15`), JetStream availability, and existing stream configuration.
+- `nats:queue-status`: Displays stream totals (`messages`, `bytes`, `replicas`, `leader`) and per-queue `Pending`, `Delayed`, `Reserved`, `Redelivered`, `Waiting`, `HasConsumer`, and `LastDelivered` metrics.
 
-## 运行测试
+## Operational Semantics
 
-仓库提供了 `compose.test.yml` 启动带 JetStream 的 NATS 2.15 测试实例：
+- **Lease Renewal & Local Settlement**: Consumer `AckWait` matches `queue.Lease` (`60s`), which active Laravel workers extend via `Renew` (`+WPI`). Each `queue.Reserved` handle tracks local settlement state and lease expiration, returning `(false, nil)` once settled or expired.
+- **Delayed Release Accounting**: `Release(ctx, delay)` with a positive delay sends JetStream `-NAK {"delay": ...}` and remains counted under consumer `NumAckPending` (`Sizes.Reserved`) during the delay period.
+- **Stream Retention Limits**: Stream limits (`MaxAge`, `MaxMsgs`, `MaxBytes`, `MaxMsgsPerSubject`) remain `0` so queued jobs stay retained until acknowledged or purged; `Check` and stream initialization return an error if an existing stream sets these limits.
+
+## Running Tests
+
+`compose.test.yml` starts a local NATS 2.15 instance with JetStream enabled:
 
 ```shell
 docker compose -f compose.test.yml up -d --wait

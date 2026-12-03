@@ -77,6 +77,7 @@ func newTestDriver(t testing.TB, blockFor time.Duration) (*natsqueue.Driver, *na
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = d.Close() })
 
 	return d, nc, stream
 }
@@ -283,7 +284,7 @@ func TestConsumerAutoRecovery(t *testing.T) {
 	}
 	_, _ = first.Delete(t.Context())
 
-	// 删除底层 consumer 模拟误删，确认下次 Reserve 自动恢复。
+	// Delete the underlying consumer and verify Reserve recreates it automatically.
 	js, err := jetstream.New(nc)
 	if err != nil {
 		t.Fatal(err)
@@ -313,13 +314,14 @@ func TestStreamValidationAndIdempotentReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = d2.Close() })
 	job, err := d2.Reserve(t.Context(), []string{"idempotent"})
 	if err != nil || job == nil || string(job.Payload()) != "ok" {
 		t.Fatalf("reopened driver Reserve = (%v, %v), want ok", job, err)
 	}
 	_, _ = job.Delete(t.Context())
 
-	// 创建不兼容的 Stream 时应拒绝打开。
+	// Reject streams with incompatible configuration.
 	badStream := uniqueStream(t)
 	js, err := jetstream.New(nc)
 	if err != nil {
@@ -337,6 +339,7 @@ func TestStreamValidationAndIdempotentReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = badDriver.Close() })
 	if err := badDriver.Push(t.Context(), "x", []byte("y"), 0); err == nil || !strings.Contains(err.Error(), "retention") {
 		t.Fatalf("incompatible stream Push returned %v, want retention error", err)
 	}
@@ -371,7 +374,7 @@ func TestDriverCheckAndStatus(t *testing.T) {
 		t.Fatalf("QueueStatus = %+v, want Pending=1 Delayed=1", q)
 	}
 
-	// 确认 Release(0) 返还后 Attempts 增加且能再次被消费。
+	// Verify Release(0) increments Attempts and makes the job reservable again.
 	job, err := d.Reserve(t.Context(), []string{"mail.send"})
 	if err != nil || job == nil {
 		t.Fatal(err)
@@ -387,7 +390,7 @@ func TestDriverCheckAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 验证重复结算返回 false。
+	// Verify operations after settlement return false.
 	if ok, err := again.Renew(t.Context()); ok || err != nil {
 		t.Fatalf("Renew after Delete = (%t, %v), want (false, nil)", ok, err)
 	}
@@ -436,7 +439,7 @@ func TestAsyncAckMode(t *testing.T) {
 		t.Fatalf("Close() = %v", err)
 	}
 
-	// 验证消息已从 Stream 中彻底清除。
+	// Verify the message is removed from the stream.
 	sizes, err := d.Sizes(t.Context(), "async")
 	if err != nil {
 		t.Fatal(err)
